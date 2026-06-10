@@ -1,752 +1,489 @@
 /**
- * Full Bookmark Folders - Chrome Extension
- * A powerful bookmark manager with advanced folder navigation and bulk operations
- * 
- * @author Your Name
- * @version 1.0.0
+ * Bookie - Smart Bookmark Manager
+ * Main entry point - wires up modules and event listeners
  */
 
-// Constants
-const CONSTANTS = {
-  SEARCH_DEBOUNCE_MS: 300,
-  TOOLTIP_POSITION_DELAY_MS: 10,
-  TOOLTIP_BOUNDARY_OFFSET_PX: 8,
-  INDENT_SPACES: 2,
-  ROOT_FOLDER_IDS: ['0', '1', '2'],
-  DEFAULT_PARENT_FOLDER_ID: '1'
-};
+import { CONSTANTS } from './js/constants.js';
+import { showModal, hideModal, promptModal, confirmModal } from './js/modals.js';
+import { createBookmarkElement, createFolderElement } from './js/tree.js';
+import { generateHtmlExport, generateCsvExport } from './js/export.js';
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // Get DOM elements and check if they exist
-  const elements = {
+  // ── DOM refs ──
+  const el = {
     titleInput: document.getElementById('title'),
     urlInput: document.getElementById('url'),
     folderTree: document.getElementById('folders'),
     saveButton: document.getElementById('save'),
     addFolderButton: document.getElementById('add-folder'),
+    moveToButton: document.getElementById('move-to'),
     searchInput: document.getElementById('search'),
     searchToggle: document.getElementById('search-toggle'),
+    themeToggleWrap: document.getElementById('theme-toggle'),
     themeToggle: document.getElementById('theme-icon'),
     exportButton: document.getElementById('export'),
     bulkSelectButton: document.getElementById('select-mode'),
+    favFilterButton: document.getElementById('fav-filter'),
     contextMenu: document.getElementById('context-menu'),
+    headerStats: document.getElementById('header-stats'),
+    suggestions: document.getElementById('suggestions'),
+    suggestionChips: document.getElementById('suggestion-chips'),
+    suggestionsStatus: document.getElementById('suggestions-status'),
+    suggestionsDebug: document.getElementById('suggestions-debug'),
     exportModal: document.getElementById('export-modal'),
     exportConfirm: document.getElementById('export-confirm'),
     exportCancel: document.getElementById('export-cancel'),
-    headerStats: document.getElementById('header-stats')
-    // Removed non-existent elements
+    renameModal: document.getElementById('rename-modal'),
+    renameInput: document.getElementById('rename-input'),
+    renameConfirm: document.getElementById('rename-confirm'),
+    renameCancel: document.getElementById('rename-cancel'),
+    deleteModal: document.getElementById('delete-modal'),
+    deleteConfirm: document.getElementById('delete-confirm'),
+    deleteCancel: document.getElementById('delete-cancel'),
+    folderModal: document.getElementById('folder-modal'),
+    folderNameInput: document.getElementById('folder-name-input'),
+    folderConfirm: document.getElementById('folder-confirm'),
+    folderCancel: document.getElementById('folder-cancel'),
+    moveModal: document.getElementById('move-modal'),
+    moveFolderTree: document.getElementById('move-folder-tree'),
+    moveConfirm: document.getElementById('move-confirm'),
+    moveCancel: document.getElementById('move-cancel'),
   };
 
-  // Log available elements for debugging
-  console.log('Elements found:', Object.keys(elements).filter(key => elements[key]));
+  if (!el.folderTree || !el.saveButton || !el.themeToggle) return;
 
-  // Modified validation to continue even if some non-critical elements are missing
-  const criticalElements = ['folderTree', 'saveButton', 'themeToggle']; // Most important elements
-  for (const key of criticalElements) {
-    if (!elements[key]) {
-      console.error(`Critical element not found: ${key}`);
-      return; // Only exit for critical elements
-    }
-  }
-
-  // For non-critical elements, just log warnings
-  for (const [key, element] of Object.entries(elements)) {
-    if (!element && !criticalElements.includes(key)) {
-      console.warn(`Non-critical element not found: ${key}`);
-    }
-  }
-  
-  // Add tooltips for action buttons
-  if (elements.saveButton) elements.saveButton.title = 'Save bookmark';
-  if (elements.addFolderButton) elements.addFolderButton.title = 'Create folder';
-  if (elements.exportButton) elements.exportButton.title = 'Export bookmarks';
-  if (elements.bulkSelectButton) elements.bulkSelectButton.title = 'Toggle bulk selection mode';
-  if (elements.themeToggle) elements.themeToggle.title = 'Toggle dark/light theme';
-
-  // Initialize variables
+  // ── State ──
   let selectedFolderId = CONSTANTS.DEFAULT_PARENT_FOLDER_ID;
   let isInBulkMode = false;
   let selectedItems = new Set();
+  let favorites = new Set();
+  let showingFavoritesOnly = false;
+  let folderMap = {};
 
-  // Initialize theme
-  const { theme, popupHeight, scrollPosition } = await chrome.storage.local.get(['theme', 'popupHeight', 'scrollPosition']);
-  if (theme === 'dark') {
+  const stored = await chrome.storage.local.get(['theme', 'scrollPosition', 'favorites']);
+  if (stored.theme === 'dark') {
     document.body.setAttribute('data-theme', 'dark');
-    elements.themeToggle.textContent = 'light_mode';
+    el.themeToggle.textContent = 'light_mode';
   }
+  if (stored.favorites) favorites = new Set(stored.favorites);
 
-  // Theme toggle
-  elements.themeToggle.addEventListener('click', async () => {
-    const isDark = document.body.getAttribute('data-theme') === 'dark';
-    if (isDark) {
-      document.body.removeAttribute('data-theme');
-      elements.themeToggle.textContent = 'dark_mode';
-      await chrome.storage.local.set({ theme: 'light' });
-    } else {
-      document.body.setAttribute('data-theme', 'dark');
-      elements.themeToggle.textContent = 'light_mode';
-      await chrome.storage.local.set({ theme: 'dark' });
-    }
-  });
-
-  // Search toggle functionality
-  if (elements.searchToggle && elements.searchInput) {
-    elements.searchToggle.addEventListener('click', () => {
-      elements.searchInput.classList.toggle('expanded');
-      if (elements.searchInput.classList.contains('expanded')) {
-        elements.searchInput.focus();
-      }
-    });
-  }
-
-  // Search functionality
-  let searchTimeout;
-  if (elements.searchInput) {
-    elements.searchInput.addEventListener('input', (e) => {
-      clearTimeout(searchTimeout);
-      searchTimeout = setTimeout(async () => {
-        const searchTerm = e.target.value.toLowerCase();
-        const items = document.querySelectorAll('.folder, .bookmark');
-
-        items.forEach(item => {
-          const nameElement = item.querySelector('.folder-name span:last-child, .bookmark-name span:last-child');
-          if (nameElement) {
-            const itemName = nameElement.textContent.toLowerCase();
-            if (searchTerm === '' || itemName.includes(searchTerm)) {
-              item.style.display = '';
-              // Show parent folders of matching items
-              let parent = item.parentElement;
-              while (parent && parent.classList.contains('folder-content')) {
-                parent.parentElement.classList.add('expanded');
-                parent = parent.parentElement.parentElement;
-              }
-            } else {
-              item.style.display = 'none';
-            }
-          }
-        });
-      }, 300);
-    });
-  }
-
-  // Restore popup height and scroll position
-  if (popupHeight) {
-    document.documentElement.style.setProperty('--popup-height', `${popupHeight}px`);
-  }
-
-  // Get current tab info and set the title and URL
+  // Current tab
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (elements.titleInput && elements.urlInput) {
-    elements.titleInput.value = tab.title;
-    elements.urlInput.value = tab.url;
+  if (el.titleInput && el.urlInput && tab) {
+    el.titleInput.value = tab.title || '';
+    el.urlInput.value = tab.url || '';
   }
 
-  /**
-   * Creates a bookmark DOM element with interactive features
-   * @param {Object} bookmark - Chrome bookmark object
-   * @param {string} bookmark.id - Unique bookmark identifier
-   * @param {string} bookmark.title - Bookmark title
-   * @param {string} bookmark.url - Bookmark URL
-   * @returns {HTMLElement} Bookmark div element
-   */
-  function createBookmarkElement(bookmark) {
-    const bookmarkDiv = document.createElement('div');
-    bookmarkDiv.className = 'bookmark';
-    bookmarkDiv.dataset.bookmarkId = bookmark.id;
-    bookmarkDiv.draggable = true;
-
-    const nameDiv = document.createElement('div');
-    nameDiv.className = 'bookmark-name';
-
-    const linkIcon = document.createElement('span');
-    linkIcon.className = 'material-icons';
-    linkIcon.textContent = 'link';
-
-    const titleSpan = document.createElement('span');
-    titleSpan.textContent = bookmark.title || 'Untitled';
-    titleSpan.title = bookmark.url || '';
-
-    nameDiv.appendChild(linkIcon);
-    nameDiv.appendChild(titleSpan);
-
-    // Handle bookmark click
-    nameDiv.addEventListener('click', () => {
-      chrome.tabs.create({ url: bookmark.url });
-    });
-
-    // Context menu
-    nameDiv.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (elements.contextMenu) {
-        // Use CSS variables instead of inline styles
-        document.documentElement.style.setProperty('--context-menu-top', `${e.clientY}px`);
-        document.documentElement.style.setProperty('--context-menu-left', `${e.clientX}px`);
-        elements.contextMenu.classList.add('visible');
-        elements.contextMenu.dataset.targetId = bookmark.id;
-      }
-    });
-
-    bookmarkDiv.appendChild(nameDiv);
-    return bookmarkDiv;
+  // ── Helpers ──
+  async function saveFavorites() {
+    await chrome.storage.local.set({ favorites: [...favorites] });
   }
 
-  /**
-   * Handles folder selection and updates UI state
-   * @param {string} folderId - ID of the selected folder
-   * @param {string[]} pathArray - Array representing the folder path
-   */
-  function selectFolder(folderId, pathArray) {
+  function toggleFavorite(id) {
+    favorites.has(id) ? favorites.delete(id) : favorites.add(id);
+    saveFavorites();
+  }
+
+  function sendRuntimeMessage(message) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage(message, (response) => {
+        if (chrome.runtime.lastError) {
+          resolve({ error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(response || {});
+      });
+    });
+  }
+
+  async function checkOllama() {
+    return sendRuntimeMessage({ type: 'CHECK_OLLAMA' });
+  }
+
+  async function suggestFolders(folderNames, bookmark) {
+    return sendRuntimeMessage({ type: 'SUGGEST_FOLDERS', folderNames, bookmark });
+  }
+
+  function formatSuggestionError(result) {
+    if (!result?.error) return 'No suggestions';
+    if (result.error === 'ollama_not_running') return 'Ollama offline';
+    if (result.error.startsWith('ollama_http_')) return `Ollama ${result.error.replace('ollama_http_', 'HTTP ')}`;
+    if (result.error === 'invalid_json') return 'Model returned invalid JSON';
+    return 'Suggestion error';
+  }
+
+  function setSuggestionDebug(result, folders = []) {
+    if (!el.suggestionsDebug) return;
+
+    const lines = [];
+    if (folders.length) lines.push(`folders: ${folders.length}`);
+    if (result?.error) lines.push(`error: ${result.error}`);
+    if (result?.details) lines.push(`details: ${result.details}`);
+    if (Array.isArray(result?.suggestions)) lines.push(`suggestions: ${JSON.stringify(result.suggestions)}`);
+    if (result?.raw) lines.push(`raw: ${result.raw}`);
+
+    if (!lines.length) {
+      el.suggestionsDebug.textContent = '';
+      el.suggestionsDebug.classList.add('hidden');
+      return;
+    }
+
+    el.suggestionsDebug.textContent = lines.join('\n');
+    el.suggestionsDebug.classList.remove('hidden');
+  }
+
+  function selectFolderById(folderId) {
     selectedFolderId = folderId;
-    console.log(`Selected folder: ${folderId}, Path: ${pathArray.join('/')}`);
-    // Update status or enable save button if needed
-    if (elements.saveButton) {
-      elements.saveButton.disabled = false; // Example: Enable save button
-    }
-    // You might want to update a status bar element here if you re-add one
-  }
-
-  /**
-   * Creates a folder DOM element with expand/collapse functionality
-   * @param {Object} folder - Chrome bookmark folder object
-   * @param {Object} expandedFolders - Map of folder IDs to expanded state
-   * @param {number} depth - Nesting depth for styling
-   * @param {string[]} parentPath - Path to parent folder
-   * @returns {HTMLElement} Folder div element with children
-   */
-  function createFolderElement(folder, expandedFolders, depth = 1, parentPath = []) {
-    const folderDiv = document.createElement('div');
-    folderDiv.className = 'folder';
-    folderDiv.dataset.folderId = folder.id;
-    folderDiv.dataset.depth = depth;
-    const fullPath = [...parentPath, folder.title];
-    folderDiv.draggable = true;
-
-    const nameDiv = document.createElement('div');
-    nameDiv.className = 'folder-name';
-
-    // Add folder icons
-    const arrowIcon = document.createElement('span');
-    arrowIcon.className = 'material-icons arrow';
-    arrowIcon.textContent = 'chevron_right';
-
-    const folderIcon = document.createElement('span');
-    folderIcon.className = 'material-icons';
-    folderIcon.textContent = 'folder';
-
-    const titleSpan = document.createElement('span');
-    titleSpan.textContent = folder.title;
-
-    // Tooltip for folder counts
-    const tooltip = document.createElement('div');
-    tooltip.className = 'folder-tooltip';
-    nameDiv.appendChild(tooltip);
-
-    nameDiv.addEventListener('mouseenter', async () => {
-      // Count folders and bookmarks inside
-      let folderCount = 0;
-      let bookmarkCount = 0;
-      async function countItems(folderObj) {
-        for (const child of folderObj.children || []) {
-          if (child.isBookmark) bookmarkCount++;
-          else {
-            folderCount++;
-            await countItems(child);
-          }
-        }
-      }
-      await countItems(folder);
-      tooltip.textContent = `${folderCount} folder${folderCount!==1?'s':''}, ${bookmarkCount} bookmark${bookmarkCount!==1?'s':''}`;
-      tooltip.classList.add('visible');
-
-      // Wait for DOM update - Use class-based positioning instead of inline styles
-      setTimeout(() => {
-        const rect = tooltip.getBoundingClientRect();
-        const popupRect = document.body.getBoundingClientRect();
-
-        // Reset all positioning classes
-        tooltip.classList.remove('tooltip-position-left', 'tooltip-position-bottom', 'tooltip-position-top');
-
-        // If tooltip goes off right, flip to left
-        if (rect.right > popupRect.right - 8) {
-          tooltip.classList.add('tooltip-position-left');
-        }
-
-        // If tooltip goes off bottom, move up
-        if (rect.bottom > popupRect.bottom - 8) {
-          tooltip.classList.add('tooltip-position-bottom');
-        }
-
-        // If tooltip goes off top, move down
-        if (rect.top < popupRect.top + 8) {
-          tooltip.classList.add('tooltip-position-top');
-        }
-      }, 10);
-      // End of re-enabled block
-    });
-    nameDiv.addEventListener('mouseleave', () => {
-      tooltip.classList.remove('visible');
-      tooltip.classList.remove('tooltip-position-left', 'tooltip-position-bottom', 'tooltip-position-top');
-    });
-
-    nameDiv.appendChild(arrowIcon);
-    nameDiv.appendChild(folderIcon);
-    nameDiv.appendChild(titleSpan);
-
-    // Handle folder selection and expansion
-    nameDiv.addEventListener('click', async (e) => {
-      if (isInBulkMode) {
-        folderDiv.classList.toggle('selected');
-        if (folderDiv.classList.contains('selected')) {
-          selectedItems.add(folder.id);
-        } else {
-          selectedItems.delete(folder.id);
-        }
-        return;
-      }
-
-      // Remove previous selection
-      const prevSelected = elements.folderTree.querySelector('.folder-name.selected');
-      if (prevSelected) {
-        prevSelected.classList.remove('selected');
-      }
-
-      // Select this folder
-      nameDiv.classList.add('selected');
-      selectFolder(folder.id, fullPath);
-
-      // Toggle folder expansion
-      folderDiv.classList.toggle('expanded');
-
-      // Store expanded state
-      const { expandedFolders = {} } = await chrome.storage.local.get('expandedFolders');
-      expandedFolders[folder.id] = folderDiv.classList.contains('expanded');
-      await chrome.storage.local.set({ expandedFolders });
-
-      e.stopPropagation();
-    });
-
-    // Context menu
-    nameDiv.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (elements.contextMenu) {
-        // Use CSS variables instead of inline styles
-        document.documentElement.style.setProperty('--context-menu-top', `${e.clientY}px`);
-        document.documentElement.style.setProperty('--context-menu-left', `${e.clientX}px`);
-        elements.contextMenu.classList.add('visible');
-        elements.contextMenu.dataset.targetId = folder.id;
-      }
-    });
-
-    // Drag and drop functionality
-    folderDiv.addEventListener('dragstart', (e) => {
-      if (ROOT_FOLDER_IDS.includes(folder.id)) {
-        e.preventDefault();
-        return;
-      }
-      e.dataTransfer.setData('text/plain', folder.id);
-      folderDiv.classList.add('dragging');
-    });
-
-    folderDiv.addEventListener('dragend', () => {
-      folderDiv.classList.remove('dragging');
-      document.querySelectorAll('.folder-name').forEach(el => {
-        el.classList.remove('drag-over');
-      });
-    });
-
-    nameDiv.addEventListener('dragenter', (e) => {
-      e.preventDefault();
-      if (ROOT_FOLDER_IDS.includes(folder.id)) return;
-      nameDiv.classList.add('drag-over');
-    });
-
-    nameDiv.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      if (ROOT_FOLDER_IDS.includes(folder.id)) {
-        e.dataTransfer.dropEffect = 'none';
-        return;
-      }
-      e.dataTransfer.dropEffect = 'move';
-    });
-
-    nameDiv.addEventListener('dragleave', () => {
-      nameDiv.classList.remove('drag-over');
-    });
-
-    nameDiv.addEventListener('drop', async (e) => {
-      e.preventDefault();
-      nameDiv.classList.remove('drag-over');
-
-      const sourceId = e.dataTransfer.getData('text/plain');
-      const targetId = folder.id;
-
-      if (!sourceId || sourceId === targetId || ROOT_FOLDER_IDS.includes(targetId)) return;
-
-      try {
-        await chrome.bookmarks.move(sourceId, { parentId: targetId });
-        await refreshFolderTree();
-      } catch (error) {
-        console.error('Error moving folder:', error);
-      }
-    });
-
-    folderDiv.appendChild(nameDiv);
-
-    // Create container for child items
-    if (folder.children && folder.children.length > 0) {
-      const contentDiv = document.createElement('div');
-      contentDiv.className = 'folder-content';
-
-      folder.children.forEach(item => {
-        try {
-          // Determine if the item is a bookmark based on the presence of a URL
-          const isBookmark = item.isBookmark !== undefined ? item.isBookmark : !!item.url;
-
-          const childElement = isBookmark ?
-            createBookmarkElement(item) :
-            createFolderElement(item, expandedFolders, depth + 1, fullPath);
-
-          contentDiv.appendChild(childElement);
-        } catch (error) {
-          console.error('Error creating child element:', error, item);
-        }
-      });
-
-      folderDiv.appendChild(contentDiv);
-    }
-
-    // Set initial expanded state
-    if (expandedFolders[folder.id]) {
-      folderDiv.classList.add('expanded');
-    }
-
-    return folderDiv;
-  }
-
-  // Context menu functionality
-  document.addEventListener('click', () => {
-    if (elements.contextMenu) {
-      elements.contextMenu.classList.remove('visible');
-    }
-  });
-
-  document.querySelectorAll('.menu-item').forEach(item => {
-    item.addEventListener('click', async (e) => {
-      if (!elements.contextMenu) return;
-      
-      const action = e.currentTarget.dataset.action;
-      const targetId = elements.contextMenu.dataset.targetId;
-
-      switch (action) {
-        case 'open':
-          const bookmark = await chrome.bookmarks.get(targetId);
-          if (bookmark[0].url) {
-            chrome.tabs.create({ url: bookmark[0].url });
-          }
-          break;
-        case 'rename':
-          const newName = prompt('Enter new name:');
-          if (newName) {
-            await chrome.bookmarks.update(targetId, { title: newName });
-            await refreshFolderTree();
-          }
-          break;
-        case 'delete':
-          if (confirm('Are you sure you want to delete this?')) {
-            await chrome.bookmarks.removeTree(targetId);
-            await refreshFolderTree();
-          }
-          break;
-        case 'export':
-          if (elements.exportModal) {
-            elements.exportModal.classList.add('visible');
-            elements.exportModal.dataset.targetId = targetId;
-          }
-          break;
-      }
-    });
-  });
-
-  // Export functionality
-  if (elements.exportButton) {
-    elements.exportButton.addEventListener('click', () => {
-      if (elements.exportModal) {
-        elements.exportModal.classList.add('visible');
-      }
-    });
-  }
-
-  if (elements.exportCancel) {
-    elements.exportCancel.addEventListener('click', () => {
-      if (elements.exportModal) {
-        elements.exportModal.classList.remove('visible');
-      }
-    });
-  }
-
-  if (elements.exportConfirm) {
-    elements.exportConfirm.addEventListener('click', async () => {
-      const format = document.querySelector('input[name="format"]:checked').value;
-      const folderId = elements.exportModal ? (elements.exportModal.dataset.targetId || '0') : '0';
-
-      try {
-        const bookmarks = await getAllBookmarks(folderId);
-        let content = '';
-
-        switch (format) {
-          case 'html':
-            content = generateHtmlExport(bookmarks);
-            break;
-          case 'json':
-            content = JSON.stringify(bookmarks, null, 2);
-            break;
-          case 'csv':
-            content = generateCsvExport(bookmarks);
-            break;
-        }
-
-        const blob = new Blob([content], { type: 'text/plain' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `bookmarks.${format}`;
-        a.click();
-        URL.revokeObjectURL(url);
-
-        if (elements.exportModal) {
-          elements.exportModal.classList.remove('visible');
-        }
-      } catch (error) {
-        console.error('Error exporting bookmarks:', error);
-      }
-    });
-  }
-
-  // Bulk selection mode
-  if (elements.bulkSelectButton) {
-    elements.bulkSelectButton.addEventListener('click', () => {
-      isInBulkMode = !isInBulkMode;
-      document.querySelectorAll('.folder, .bookmark').forEach(item => {
-        item.classList.toggle('selectable', isInBulkMode);
-      });
-      elements.bulkSelectButton.classList.toggle('active', isInBulkMode);
-      selectedItems.clear();
-    });
-  }
-
-  /**
-   * Retrieves all bookmarks from a specific folder
-   * @param {string} folderId - ID of the folder to retrieve
-   * @returns {Promise<Object>} Bookmark tree structure
-   */
-  async function getAllBookmarks(folderId) {
-    const bookmarks = await chrome.bookmarks.getSubTree(folderId);
-    return bookmarks[0];
-  }
-
-  /**
-   * Generates HTML export in Netscape bookmark format
-   * @param {Object} bookmarks - Bookmark tree to export
-   * @returns {string} HTML formatted bookmark file content
-   */
-  function generateHtmlExport(bookmarks) {
-    let html = '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n';
-    html += '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n';
-    html += '<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n';
-
-    function processNode(node, level = 1) {
-      const indent = '  '.repeat(level);
-      if (node.url) {
-        html += `${indent}<DT><A HREF="${node.url}">${node.title}</A>\n`;
-      } else {
-        html += `${indent}<DT><H3>${node.title}</H3>\n${indent}<DL><p>\n`;
-        node.children?.forEach(child => processNode(child, level + 1));
-        html += `${indent}</DL><p>\n`;
+    el.saveButton.disabled = false;
+    const prev = el.folderTree.querySelector('.folder-name.selected');
+    if (prev) prev.classList.remove('selected');
+    const folderEl = el.folderTree.querySelector(`[data-folder-id="${folderId}"]`);
+    if (folderEl) {
+      const name = folderEl.querySelector(':scope > .folder-name');
+      if (name) name.classList.add('selected');
+      let parent = folderEl.parentElement;
+      while (parent?.classList.contains('folder-content')) {
+        parent.parentElement.classList.add('expanded');
+        parent = parent.parentElement.parentElement;
       }
     }
-
-    processNode(bookmarks);
-    html += '</DL><p>';
-    return html;
   }
 
-  /**
-   * Generates CSV export of bookmarks
-   * @param {Object} bookmarks - Bookmark tree to export
-   * @returns {string} CSV formatted bookmark data
-   */
-  function generateCsvExport(bookmarks) {
-    let csv = 'Title,URL,Folder\n';
+  // Context menu
+  let ctxTargetId = null;
 
-    function processNode(node, path = '') {
-      if (node.url) {
-        csv += `"${node.title}","${node.url}","${path}"\n`;
-      } else {
-        const newPath = path ? `${path}/${node.title}` : node.title;
-        node.children?.forEach(child => processNode(child, newPath));
-      }
-    }
-
-    processNode(bookmarks);
-    return csv;
+  function showContextMenu(x, y, targetId, isBookmark) {
+    ctxTargetId = targetId;
+    document.documentElement.style.setProperty('--context-menu-top', `${y}px`);
+    document.documentElement.style.setProperty('--context-menu-left', `${x}px`);
+    const favLabel = el.contextMenu.querySelector('.fav-label');
+    if (favLabel) favLabel.textContent = favorites.has(targetId) ? 'Unfavorite' : 'Favorite';
+    el.contextMenu.querySelector('[data-action="open"]').style.display = isBookmark ? '' : 'none';
+    el.contextMenu.querySelector('[data-action="favorite"]').style.display = isBookmark ? '' : 'none';
+    el.contextMenu.classList.add('visible');
   }
 
-  /**
-   * Updates the header statistics with total folder and bookmark counts
-   * @returns {Promise<void>}
-   */
-  async function updateFolderStats() {
-    try {
-      const stats = { folders: 0, bookmarks: 0 };
-      async function countItems(folderId) {
-        const items = await chrome.bookmarks.getChildren(folderId);
-        for (const item of items) {
-          if (item.url) {
-            stats.bookmarks++;
-          } else {
-            stats.folders++;
-            await countItems(item.id);
-          }
-        }
-      }
-      await countItems('0');
-      if (elements.headerStats) {
-        // Use a standard hyphen instead of the bullet character to avoid encoding issues
-        elements.headerStats.textContent = `${stats.folders} folder${stats.folders!==1?'s':''} - ${stats.bookmarks} bookmark${stats.bookmarks!==1?'s':''}`;
-      }
-    } catch (error) {
-      console.error('Error updating folder stats:', error);
+  // Tree context - shared callbacks passed to tree.js
+  const treeCtx = {
+    favorites,
+    toggleFavorite,
+    showContextMenu,
+    folderTree: el.folderTree,
+    onSelectFolder: (id) => { selectedFolderId = id; el.saveButton.disabled = false; },
+    isInBulkMode: () => isInBulkMode,
+    selectedItems: () => selectedItems,
+    refreshFolderTree,
+  };
+
+  // ── Folder map + tree refresh ──
+  function buildFolderMap(node, path = []) {
+    if (!node.url) {
+      const p = node.title ? [...path, node.title] : path;
+      folderMap[node.id] = { name: node.title, path: p.join('/') };
+      (node.children || []).forEach(c => buildFolderMap(c, p));
     }
   }
 
-  /**
-   * Refreshes the entire folder tree display
-   * Fetches bookmarks from Chrome API and rebuilds the UI
-   * @returns {Promise<void>}
-   */
   async function refreshFolderTree() {
     try {
-      console.log('Refreshing folder tree...');
-      // Fetch the direct children of the root node ('0')
-      const topLevelFolders = await chrome.bookmarks.getChildren('0');
-      console.log('Top level folders:', topLevelFolders);
+      const topLevel = await chrome.bookmarks.getChildren('0');
       const { expandedFolders = {} } = await chrome.storage.local.get('expandedFolders');
+      el.folderTree.innerHTML = '';
+      folderMap = {};
 
-      elements.folderTree.innerHTML = ''; // Clear existing tree
-
-      // Iterate through the top-level items (usually Bookmarks Bar, Other Bookmarks, etc.)
-      for (const topLevelItem of topLevelFolders) {
-        // We only want to display folders at the top level
-        if (!topLevelItem.url) {
-          try {
-            // Fetch the full subtree for this top-level folder to pass to createFolderElement
-            const folderSubTree = await chrome.bookmarks.getSubTree(topLevelItem.id);
-            console.log(`Subtree for ${topLevelItem.title}:`, folderSubTree);
-
-            if (folderSubTree && folderSubTree.length > 0) {
-              // Process the folder's children to mark bookmarks vs folders
-              const processedFolder = folderSubTree[0];
-              if (processedFolder.children) {
-                processedFolder.children = processedFolder.children.map(child => {
-                  return {
-                    ...child,
-                    isBookmark: !!child.url
-                  };
-                });
-              }
-
-              // Pass the processed folder object to createFolderElement
-              const element = createFolderElement(processedFolder, expandedFolders);
-              elements.folderTree.appendChild(element);
-            }
-          } catch (error) {
-            console.error(`Error processing folder ${topLevelItem.id}:`, error);
-          }
-        }
-        // We generally don't display bookmarks directly under the root '0'
+      for (const item of topLevel) {
+        if (item.url) continue;
+        const [subtree] = await chrome.bookmarks.getSubTree(item.id);
+        buildFolderMap(subtree);
+        el.folderTree.appendChild(createFolderElement(subtree, expandedFolders, treeCtx));
       }
 
-      await updateFolderStats();
-    } catch (error) {
-      console.error("Error refreshing folder tree:", error);
-      if (elements.folderTree) {
-        elements.folderTree.innerHTML = 'Error loading bookmarks.'; // Display error to user
-      }
+      await updateStats();
+      if (showingFavoritesOnly) applyFavoritesFilter();
+    } catch (err) {
+      console.error('Tree refresh error:', err);
     }
   }
 
-  // Add new folder
-  if (elements.addFolderButton) {
-    elements.addFolderButton.addEventListener('click', async () => {
-    if (!selectedFolderId) {
-      console.error('No parent folder selected');
-      return;
+  async function updateStats() {
+    const stats = { folders: 0, bookmarks: 0 };
+    async function count(folderId) {
+      for (const item of await chrome.bookmarks.getChildren(folderId)) {
+        if (item.url) stats.bookmarks++;
+        else { stats.folders++; await count(item.id); }
+      }
     }
+    await count('0');
+    if (el.headerStats) {
+      el.headerStats.textContent = `${stats.folders} folder${stats.folders !== 1 ? 's' : ''} \u00B7 ${stats.bookmarks} bookmark${stats.bookmarks !== 1 ? 's' : ''}`;
+    }
+  }
 
-    const folderName = prompt('Enter folder name:');
-    if (!folderName) return;
+  // ── Move-to modal ──
+  async function showMoveModal(sourceId) {
+    let moveTargetId = null;
+    el.moveConfirm.disabled = true;
+    el.moveFolderTree.innerHTML = '';
 
-    try {
-      await chrome.bookmarks.create({
-        parentId: selectedFolderId,
-        title: folderName
+    const tree = await chrome.bookmarks.getTree();
+    function build(node, container) {
+      if (node.url || node.id === sourceId) return;
+      const div = document.createElement('div');
+      div.className = 'move-folder-item';
+      const span = document.createElement('span');
+      span.className = 'move-folder-name';
+      span.textContent = node.title || 'Root';
+      div.appendChild(span);
+      div.addEventListener('click', (e) => {
+        e.stopPropagation();
+        el.moveFolderTree.querySelectorAll('.selected').forEach(s => s.classList.remove('selected'));
+        div.classList.add('selected');
+        moveTargetId = node.id;
+        el.moveConfirm.disabled = false;
       });
-      await refreshFolderTree();
-    } catch (error) {
-      console.error('Error creating folder:', error);
+      container.appendChild(div);
+      if (node.children) {
+        const sub = document.createElement('div');
+        sub.className = 'move-folder-children';
+        node.children.forEach(c => build(c, sub));
+        if (sub.children.length) container.appendChild(sub);
+      }
     }
+    tree[0].children.forEach(c => build(c, el.moveFolderTree));
+
+    return new Promise((resolve) => {
+      showModal(el.moveModal);
+      const done = (val) => { cleanup(); hideModal(el.moveModal); resolve(val); };
+      const cleanup = () => {
+        el.moveConfirm.removeEventListener('click', onOk);
+        el.moveCancel.removeEventListener('click', onNo);
+        document.removeEventListener('keydown', onKey);
+      };
+      const onOk = () => done(moveTargetId);
+      const onNo = () => done(null);
+      const onKey = (e) => { if (e.key === 'Escape') done(null); };
+      el.moveConfirm.addEventListener('click', onOk);
+      el.moveCancel.addEventListener('click', onNo);
+      document.addEventListener('keydown', onKey);
     });
   }
 
-  // Initialize the folder tree and restore states
-  try {
-    await refreshFolderTree();
+  // ── Ollama suggestions ──
+  async function requestSuggestions() {
+    const title = el.titleInput?.value || '';
+    const url = el.urlInput?.value || '';
+    if (!title && !url) return;
 
-    // If no stored states, expand first level by default
-    const { expandedFolders = {} } = await chrome.storage.local.get('expandedFolders');
-    if (Object.keys(expandedFolders).length === 0) {
-      const firstLevelFolders = elements.folderTree.querySelectorAll(':scope > .folder');
-      firstLevelFolders.forEach(folder => {
-        folder.classList.add('expanded');
-        expandedFolders[folder.dataset.folderId] = true;
-      });
-      await chrome.storage.local.set({ expandedFolders });
-    }
+    const folders = Object.entries(folderMap)
+      .map(([id, folder]) => ({
+        id,
+        name: folder.name,
+        path: folder.path,
+      }))
+      .filter((folder) => folder.name);
 
-      // Restore scroll position after folder tree is initialized
-      if (scrollPosition && elements.folderTree) {
-        elements.folderTree.scrollTop = scrollPosition;
-      }
+    if (folders.length < 2) return;
 
-      // Save scroll position when user scrolls
-      if (elements.folderTree) {
-        elements.folderTree.addEventListener('scroll', async () => {
-          await chrome.storage.local.set({
-            scrollPosition: elements.folderTree.scrollTop
-          });
+    el.suggestions.classList.remove('hidden');
+    el.suggestionChips.innerHTML = '';
+    el.suggestionsStatus.textContent = 'Thinking...';
+    setSuggestionDebug(null);
+
+    const result = await suggestFolders(folders, { title, url });
+    const suggestions = result?.suggestions || [];
+
+    if (suggestions.length > 0) {
+      el.suggestionsStatus.textContent = '';
+      setSuggestionDebug(result, folders);
+      suggestions.forEach((folderId) => {
+        const folder = folderMap[folderId];
+        if (!folder) return;
+
+        const chip = document.createElement('button');
+        chip.className = 'suggestion-chip';
+        chip.textContent = folder.name;
+        chip.title = folder.path || folder.name;
+        chip.addEventListener('click', () => {
+          selectFolderById(folderId);
+          el.suggestionChips.querySelectorAll('.suggestion-chip').forEach(c => c.classList.remove('selected'));
+          chip.classList.add('selected');
         });
-      }
-
-  } catch (error) {
-    console.error('Error initializing folder tree:', error);
+        el.suggestionChips.appendChild(chip);
+      });
+    } else {
+      el.suggestionsStatus.textContent = formatSuggestionError(result);
+      setSuggestionDebug(result, folders);
+    }
   }
 
-  // Save bookmark
-  elements.saveButton.addEventListener('click', async () => {
-    if (!selectedFolderId) {
-      console.error('No folder selected');
+  // ── Favorites filter ──
+  function applyFavoritesFilter() {
+    const bookmarks = document.querySelectorAll('.bookmark');
+    const folders = document.querySelectorAll('.folder');
+    if (!showingFavoritesOnly) {
+      bookmarks.forEach(b => b.style.display = '');
+      folders.forEach(f => f.style.display = '');
       return;
     }
+    bookmarks.forEach(b => {
+      b.style.display = favorites.has(b.dataset.bookmarkId) ? '' : 'none';
+    });
+    [...folders].reverse().forEach(f => {
+      const content = f.querySelector(':scope > .folder-content');
+      const hasVisible = content && [...content.children].some(c => c.style.display !== 'none');
+      f.style.display = hasVisible ? '' : 'none';
+      if (hasVisible) f.classList.add('expanded');
+    });
+  }
 
-    try {
-      await chrome.bookmarks.create({
-        parentId: selectedFolderId,
-        title: elements.titleInput.value,
-        url: elements.urlInput.value
+  // ══════════════════════════════════════
+  // EVENT LISTENERS
+  // ══════════════════════════════════════
+
+  // Theme
+  (el.themeToggleWrap || el.themeToggle).addEventListener('click', async () => {
+    const isDark = document.body.getAttribute('data-theme') === 'dark';
+    document.body[isDark ? 'removeAttribute' : 'setAttribute']('data-theme', 'dark');
+    el.themeToggle.textContent = isDark ? 'dark_mode' : 'light_mode';
+    await chrome.storage.local.set({ theme: isDark ? 'light' : 'dark' });
+  });
+
+  // Search
+  let searchTimeout;
+  el.searchToggle?.addEventListener('click', () => {
+    el.searchInput.classList.toggle('expanded');
+    if (el.searchInput.classList.contains('expanded')) el.searchInput.focus();
+  });
+  el.searchInput?.addEventListener('input', (e) => {
+    clearTimeout(searchTimeout);
+    searchTimeout = setTimeout(() => {
+      const term = e.target.value.toLowerCase();
+      document.querySelectorAll('.folder, .bookmark').forEach(item => {
+        const nameEl = item.querySelector('.folder-name span:last-child, .bookmark-name span:last-child');
+        if (!nameEl) return;
+        if (!term || nameEl.textContent.toLowerCase().includes(term)) {
+          item.style.display = '';
+          let p = item.parentElement;
+          while (p?.classList.contains('folder-content')) { p.parentElement.classList.add('expanded'); p = p.parentElement.parentElement; }
+        } else {
+          item.style.display = 'none';
+        }
       });
-      window.close();
-    } catch (error) {
-      console.error('Error saving bookmark:', error);
+    }, CONSTANTS.SEARCH_DEBOUNCE_MS);
+  });
+
+  // Favorites filter
+  el.favFilterButton?.addEventListener('click', () => {
+    showingFavoritesOnly = !showingFavoritesOnly;
+    el.favFilterButton.classList.toggle('active', showingFavoritesOnly);
+    el.favFilterButton.querySelector('.material-icons').textContent = showingFavoritesOnly ? 'star' : 'star_border';
+    applyFavoritesFilter();
+  });
+
+  // Context menu actions
+  document.addEventListener('click', () => el.contextMenu.classList.remove('visible'));
+  document.querySelectorAll('.menu-item').forEach(item => {
+    item.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const action = e.currentTarget.dataset.action;
+      el.contextMenu.classList.remove('visible');
+      if (!ctxTargetId) return;
+
+      if (action === 'open') {
+        const [bm] = await chrome.bookmarks.get(ctxTargetId);
+        if (bm.url) chrome.tabs.create({ url: bm.url });
+      } else if (action === 'favorite') {
+        toggleFavorite(ctxTargetId);
+        await refreshFolderTree();
+      } else if (action === 'rename') {
+        const [cur] = await chrome.bookmarks.get(ctxTargetId);
+        const name = await promptModal(el.renameModal, el.renameInput, el.renameConfirm, el.renameCancel, cur.title);
+        if (name) { await chrome.bookmarks.update(ctxTargetId, { title: name }); await refreshFolderTree(); }
+      } else if (action === 'move') {
+        const target = await showMoveModal(ctxTargetId);
+        if (target) { await chrome.bookmarks.move(ctxTargetId, { parentId: target }); await refreshFolderTree(); }
+      } else if (action === 'delete') {
+        const [it] = await chrome.bookmarks.get(ctxTargetId);
+        if (await confirmModal(el.deleteModal, el.deleteConfirm, el.deleteCancel, `Delete "${it.title}"? This cannot be undone.`)) {
+          it.url ? await chrome.bookmarks.remove(ctxTargetId) : await chrome.bookmarks.removeTree(ctxTargetId);
+          favorites.delete(ctxTargetId); await saveFavorites(); await refreshFolderTree();
+        }
+      } else if (action === 'export') {
+        showModal(el.exportModal);
+        el.exportModal.dataset.targetId = ctxTargetId;
+      }
+    });
+  });
+
+  // Export
+  el.exportButton?.addEventListener('click', () => showModal(el.exportModal));
+  el.exportCancel?.addEventListener('click', () => hideModal(el.exportModal));
+  el.exportConfirm?.addEventListener('click', async () => {
+    const fmt = document.querySelector('input[name="format"]:checked').value;
+    const [bm] = await chrome.bookmarks.getSubTree(el.exportModal.dataset.targetId || '0');
+    let content = fmt === 'html' ? generateHtmlExport(bm) : fmt === 'csv' ? generateCsvExport(bm) : JSON.stringify(bm, null, 2);
+    const url = URL.createObjectURL(new Blob([content], { type: 'text/plain' }));
+    try { Object.assign(document.createElement('a'), { href: url, download: `bookmarks.${fmt}` }).click(); }
+    finally { URL.revokeObjectURL(url); }
+    hideModal(el.exportModal);
+  });
+
+  // Bulk select
+  el.bulkSelectButton?.addEventListener('click', () => {
+    isInBulkMode = !isInBulkMode;
+    document.querySelectorAll('.folder, .bookmark').forEach(i => i.classList.toggle('selectable', isInBulkMode));
+    el.bulkSelectButton.classList.toggle('active', isInBulkMode);
+    selectedItems.clear();
+  });
+
+  // Move-to toolbar button
+  el.moveToButton?.addEventListener('click', async () => {
+    if (!isInBulkMode || !selectedItems.size) return;
+    const target = await showMoveModal([...selectedItems][0]);
+    if (target) {
+      for (const id of selectedItems) await chrome.bookmarks.move(id, { parentId: target }).catch(console.error);
+      await refreshFolderTree();
     }
   });
+
+  // Add folder
+  el.addFolderButton?.addEventListener('click', async () => {
+    if (!selectedFolderId) return;
+    const name = await promptModal(el.folderModal, el.folderNameInput, el.folderConfirm, el.folderCancel);
+    if (name) { await chrome.bookmarks.create({ parentId: selectedFolderId, title: name }); await refreshFolderTree(); }
+  });
+
+  // Save bookmark
+  el.saveButton.addEventListener('click', async () => {
+    if (!selectedFolderId) return;
+    await chrome.bookmarks.create({ parentId: selectedFolderId, title: el.titleInput.value, url: el.urlInput.value });
+    window.close();
+  });
+
+  // ── Init ──
+  await refreshFolderTree();
+
+  const { expandedFolders: ef = {} } = await chrome.storage.local.get('expandedFolders');
+  if (!Object.keys(ef).length) {
+    const expanded = {};
+    el.folderTree.querySelectorAll(':scope > .folder').forEach(f => { f.classList.add('expanded'); expanded[f.dataset.folderId] = true; });
+    await chrome.storage.local.set({ expandedFolders: expanded });
+  }
+
+  if (stored.scrollPosition) el.folderTree.scrollTop = stored.scrollPosition;
+  let scrollTimer;
+  el.folderTree.addEventListener('scroll', () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => chrome.storage.local.set({ scrollPosition: el.folderTree.scrollTop }), 250);
+  });
+
+  // Ollama - check and suggest
+  const ollamaStatus = await checkOllama();
+  if (ollamaStatus?.running) {
+    requestSuggestions();
+  } else if (el.suggestionsStatus) {
+    el.suggestions.classList.remove('hidden');
+    el.suggestionsStatus.textContent = formatSuggestionError(ollamaStatus);
+    setSuggestionDebug(ollamaStatus);
+  }
 });

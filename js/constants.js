@@ -1,0 +1,5 @@
+export const CONSTANTS = {
+  SEARCH_DEBOUNCE_MS: 300,
+  ROOT_FOLDER_IDS: ['0', '1', '2'],
+  DEFAULT_PARENT_FOLDER_ID: '1'
+};
